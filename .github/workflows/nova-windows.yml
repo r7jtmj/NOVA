@@ -1,0 +1,51 @@
+name: NOVA Windows build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['NOVA-build-source.zip']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Extract reviewed source
+        shell: pwsh
+        run: |
+          if (!(Test-Path NOVA-build-source.zip)) { throw 'Upload NOVA-build-source.zip to the repository root first.' }
+          Expand-Archive NOVA-build-source.zip -DestinationPath project
+      - name: Install
+        working-directory: project
+        run: npm install --no-fund
+      - name: Audit
+        working-directory: project
+        run: npm audit --audit-level=high
+      - name: Unit tests
+        working-directory: project
+        run: npm test
+      - name: Build Windows executable
+        working-directory: project
+        run: npm run dist
+      - name: Verify executable exists
+        shell: pwsh
+        run: |
+          $f = Get-Item project/release/NOVA.exe
+          if ($f.Length -lt 50MB) { throw 'Unexpectedly small executable' }
+          Get-FileHash $f.FullName -Algorithm SHA256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NOVA-Windows-test-build
+          path: project/release/NOVA.exe
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-lock
+          path: project/package-lock.json
+          retention-days: 1
