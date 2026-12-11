@@ -1,0 +1,90 @@
+name: NOVA signed release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version in package.json (example 1.0.1)'
+        required: true
+        type: string
+      source_sha256:
+        description: 'SHA-256 of reviewed NOVA-build-source.zip'
+        required: true
+        type: string
+      approval:
+        description: 'Type CREATE DRAFT after reviewing actual test results'
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: nova-signed-release
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main' && inputs.approval == 'CREATE DRAFT'
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify reviewed archive and release prerequisites
+        shell: pwsh
+        env:
+          EXPECTED_HASH: ${{ inputs.source_sha256 }}
+          EXPECTED_VERSION: ${{ inputs.version }}
+        run: |
+          if ($env:EXPECTED_HASH -notmatch '^[0-9a-fA-F]{64}$') { throw 'Invalid archive SHA256' }
+          if ((Get-FileHash NOVA-build-source.zip -Algorithm SHA256).Hash -ne $env:EXPECTED_HASH) { throw 'Source archive hash mismatch' }
+          if ($env:EXPECTED_VERSION -notmatch '^\d+\.\d+\.\d+$') { throw 'Only stable semantic versions allowed' }
+          Expand-Archive NOVA-build-source.zip -DestinationPath project
+          $pkg = Get-Content project/package.json -Raw | ConvertFrom-Json
+          if ($pkg.version -ne $env:EXPECTED_VERSION) { throw 'Version mismatch' }
+          if (!(Test-Path project/package-lock.json)) { throw 'Commit the audited lockfile into the source archive first' }
+          if (!(Test-Path project/RELEASE_APPROVED.md)) { throw 'Owner must document real Windows release checks in RELEASE_APPROVED.md' }
+          if ((Get-Content project/RELEASE_APPROVED.md -Raw) -match '\[ \]') { throw 'Uncompleted approval checks' }
+          if (Test-Path project/keys/nova-update-private.pem) { throw 'Private key must not be in the source archive' }
+          Push-Location project
+          node -e "const k=require('./src/main/update-key.js'); if(!k || require('crypto').createPublicKey(k).asymmetricKeyType!=='ed25519')process.exit(1)"
+          if ($LASTEXITCODE -ne 0) { throw 'Missing or invalid embedded public key' }
+          node scripts/check-build-inputs.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Build input validation failed' }
+          Pop-Location
+      - run: npm ci --no-fund
+        working-directory: project
+      - run: npm audit --audit-level=high
+        working-directory: project
+      - run: npm test
+        working-directory: project
+      - run: npm run dist
+        working-directory: project
+      - name: Actual Windows startup and window controls
+        shell: powershell
+        working-directory: project
+        run: |
+          & .\scripts\windows-smoke.ps1 -Exe release/NOVA.exe
+          if (!$?) { throw 'Windows smoke test failed' }
+      - name: Sign and verify portable update
+        working-directory: project
+        shell: pwsh
+        env:
+          NOVA_UPDATE_PRIVATE_KEY: ${{ secrets.NOVA_UPDATE_PRIVATE_KEY }}
+        run: |
+          if (!$env:NOVA_UPDATE_PRIVATE_KEY) { throw 'Set NOVA_UPDATE_PRIVATE_KEY in GitHub Actions secrets; never commit it' }
+          node scripts/sign-release.mjs release/NOVA.exe --require-embedded-key
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/verify-release.mjs release/NOVA.exe release/latest.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $h=(Get-FileHash release/NOVA.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$h  NOVA.exe" | Set-Content release/SHA256SUMS.txt -Encoding ascii
+      - name: Create draft only (owner publishes after update validation)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          gh release create "v$env:VERSION" project/release/NOVA.exe project/release/latest.json project/release/SHA256SUMS.txt --target "${{ github.sha }}" --draft --title "NOVA $env:VERSION" --notes "Verified build candidate. Owner approval required before publishing."
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
