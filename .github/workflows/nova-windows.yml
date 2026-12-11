@@ -6,7 +6,36 @@ on:
     paths: ['NOVA-build-source.zip']
 permissions:
   contents: read
+concurrency:
+  group: nova-windows-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
+  renderer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Extract reviewed source
+        run: unzip -q NOVA-build-source.zip -d project
+      - run: python -m pip install playwright==1.51.0
+      - run: python -m playwright install --with-deps chromium
+      - name: Renderer checks (mocked IPC, not live)
+        working-directory: project
+        shell: bash
+        env:
+          NOVA_TEST_BROWSER: ''
+        run: |
+          set -o pipefail
+          python tests/ui/run_ui.py 2>&1 | tee ui-results.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: NOVA-renderer-report
+          path: project/ui-results.txt
+          retention-days: 1
   build:
     runs-on: windows-latest
     timeout-minutes: 40
@@ -20,9 +49,17 @@ jobs:
         run: |
           if (!(Test-Path NOVA-build-source.zip)) { throw 'Upload NOVA-build-source.zip to the repository root first.' }
           Expand-Archive NOVA-build-source.zip -DestinationPath project
-      - name: Install
+      - name: Install dependencies
         working-directory: project
-        run: npm install --no-fund
+        shell: pwsh
+        run: |
+          if (Test-Path package-lock.json) { npm ci --no-fund } else { npm install --no-fund }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-lock
+          path: project/package-lock.json
+          retention-days: 1
       - name: Audit
         working-directory: project
         run: npm audit --audit-level=high
@@ -32,20 +69,38 @@ jobs:
       - name: Build Windows executable
         working-directory: project
         run: npm run dist
-      - name: Verify executable exists
+      - name: Verify executable structure
         shell: pwsh
         run: |
           $f = Get-Item project/release/NOVA.exe
           if ($f.Length -lt 50MB) { throw 'Unexpectedly small executable' }
+          $s = [IO.File]::OpenRead($f.FullName)
+          try {
+            if ($s.ReadByte() -ne 77 -or $s.ReadByte() -ne 90) { throw 'Missing Windows MZ header' }
+          } finally { $s.Dispose() }
           Get-FileHash $f.FullName -Algorithm SHA256
+      - name: Archive candidate before GUI test (not a release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: NOVA-Windows-candidate-not-yet-GUI-verified
+          path: project/release/NOVA.exe
+          retention-days: 1
+          if-no-files-found: error
+      - name: Real portable Windows launch and login screen smoke test
+        working-directory: project
+        shell: powershell
+        run: |
+          & .\scripts\windows-smoke.ps1 -Exe release/NOVA.exe | Tee-Object -FilePath windows-smoke-results.txt
+          if (!$?) { throw 'Windows smoke test failed' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: NOVA-Windows-smoke-report
+          path: project/windows-smoke-results.txt
+          retention-days: 1
       - uses: actions/upload-artifact@v4
         with:
           name: NOVA-Windows-test-build
           path: project/release/NOVA.exe
           retention-days: 1
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        with:
-          name: package-lock
-          path: project/package-lock.json
-          retention-days: 1
