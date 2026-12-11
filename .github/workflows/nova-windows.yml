@@ -49,6 +49,9 @@ jobs:
         run: |
           if (!(Test-Path NOVA-build-source.zip)) { throw 'Upload NOVA-build-source.zip to the repository root first.' }
           Expand-Archive NOVA-build-source.zip -DestinationPath project
+      - name: Validate packaging inputs and icon
+        working-directory: project
+        run: node scripts/check-build-inputs.mjs
       - name: Install dependencies
         working-directory: project
         shell: pwsh
@@ -69,6 +72,21 @@ jobs:
       - name: Build Windows executable
         working-directory: project
         run: npm run dist
+      - name: Create complete Windows app folder ZIP
+        working-directory: project
+        shell: powershell
+        run: |
+          if (!(Test-Path release/win-unpacked/NOVA.exe)) {
+            npm run dist:folder
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & .\scripts\package-folder.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NOVA-Windows-folder-candidate
+          path: project/release/NOVA-Windows-Folder.zip
+          retention-days: 1
+          if-no-files-found: error
       - name: Verify executable structure
         shell: pwsh
         run: |
